@@ -43,7 +43,12 @@ export function MessagesScreen({ store }: { store: Store }) {
   const unpaidMsg = (c: Customer) =>
     custom.trim()
       ? custom
-      : `Assalam o Alaikum ${c.name}, your medical bill at Zeeshan Medical Store for ${monthName} is ${fmtMoney(balanceOf(c))}. Kindly clear your payment. Shukriya.`;
+      : `Assalam o Alaikum ${c.name}, your Monthly medical bill at Zeeshan Medical Store Mircolony for ${monthName} is ${fmtMoney(balanceOf(c))}. Kindly clear your payment.
+      EasyPaisa : 03008242685
+      JazzCash : 03008242685 
+      If you are sending money online, attach your screenshot here
+      Regards, Owner Zeeshan Medical Store 
+      Thankyou.`;
 
   const paidMsg = (c: Customer) =>
     custom.trim()

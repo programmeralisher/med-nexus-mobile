@@ -360,9 +360,7 @@ export function LedgerScreen({
                               {g.payments > 0 && ` · Paid ${fmtMoney(g.paid)}`}
                             </span>
                           </span>
-                          <span className="shrink-0 text-sm font-semibold text-foreground">
-                            {fmtMoney(g.purchases)}
-                          </span>
+                          
                         </button>
                       </td>
                     </tr>
