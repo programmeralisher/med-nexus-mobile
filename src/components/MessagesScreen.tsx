@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { balanceOf, fmtMoney, monthKey, type Customer, type Store } from "@/lib/store";
 import { MessageCircle, Search, Send } from "lucide-react";
+import { isReminderDue, REMINDER_DAY } from "@/lib/reminders";
 import { Capacitor } from "@capacitor/core";
 import { Browser } from "@capacitor/browser";
 
@@ -36,6 +37,27 @@ export function MessagesScreen({ store }: { store: Store }) {
 
   const unpaid = store.data.customers.filter((c) => !c.paidMonths.includes(mk));
   const paid = store.data.customers.filter((c) => c.paidMonths.includes(mk));
+
+  const due = store.data.customers.filter((c) => isReminderDue(c));
+  // Who has already been sent a reminder from this phone this month.
+  const remindedKey = `zeeshan-medical-khatta-reminded-${mk}`;
+  const [reminded, setReminded] = React.useState<string[]>(() => {
+    try {
+      return JSON.parse(window.localStorage.getItem(remindedKey) ?? "[]");
+    } catch {
+      return [];
+    }
+  });
+  const remind = (c: Customer) => {
+    send(c.contact, unpaidMsg(c), c.name);
+    const next = [...new Set([...reminded, c.id])];
+    setReminded(next);
+    try {
+      window.localStorage.setItem(remindedKey, JSON.stringify(next));
+    } catch {
+      /* only the "Sent" label is lost */
+    }
+  };
 
   const q = query.trim().toLowerCase();
   const filteredCustomers = store.data.customers.filter((c) => c.name.toLowerCase().includes(q));
@@ -97,6 +119,35 @@ export function MessagesScreen({ store }: { store: Store }) {
             <Send className="h-4 w-4" /> Send
           </Button>
         </div>
+      </div>
+
+      <div className="rounded-2xl border border-border bg-card p-4">
+        <h2 className="text-base font-bold text-foreground">Reminders due ({due.length})</h2>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {new Date().getDate() < REMINDER_DAY
+            ? `Reminders start on the ${REMINDER_DAY}th of the month.`
+            : "Owes money, not marked paid this month, and no payment for over 30 days."}
+        </p>
+        <ul className="mt-2 max-h-72 space-y-2 overflow-auto">
+          {due.map((c) => (
+            <li key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-foreground">{c.name}</p>
+                <p className="truncate text-xs text-muted-foreground">
+                  {fmtMoney(balanceOf(c))} · {c.contact || "no contact"}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant={reminded.includes(c.id) ? "outline" : "success"}
+                disabled={!c.contact}
+                onClick={() => remind(c)}
+              >
+                <Send className="h-4 w-4" /> {reminded.includes(c.id) ? "Sent" : "Remind"}
+              </Button>
+            </li>
+          ))}
+        </ul>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">

@@ -1,3 +1,4 @@
+import { Checkbox } from "@/components/ui/checkbox";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -39,6 +40,7 @@ export function LedgerScreen({
   const [payOpen, setPayOpen] = React.useState(false);
   const [payAmount, setPayAmount] = React.useState("");
   const [payNote, setPayNote] = React.useState("");
+  const [payMarkPaid, setPayMarkPaid] = React.useState(false);
   const [desc, setDesc] = React.useState("");
   const [amount, setAmount] = React.useState("");
   const [period, setPeriod] = React.useState<Period>("monthly");
@@ -156,6 +158,8 @@ export function LedgerScreen({
       // snapshot (see the comment on Entry.balanceBefore in lib/store.ts).
       balanceBefore: total,
     });
+    if (payMarkPaid) store.markPaid(c.id, monthKey(new Date().toISOString()));
+    setPayMarkPaid(false);
     setPayAmount("");
     setPayNote("");
     setPayOpen(false);
@@ -464,6 +468,10 @@ export function LedgerScreen({
             <p className="text-sm text-muted-foreground">
               Current total {fmtMoney(total)} → {fmtMoney(total - (Number(payAmount) || 0))}
             </p>
+            <label className="flex items-center gap-2 text-sm text-foreground">
+              <Checkbox checked={payMarkPaid} onCheckedChange={(v) => setPayMarkPaid(v === true)} />
+              Mark {new Date().toLocaleString("en-GB", { month: "long" })} as paid
+            </label>
           </div>
           <DialogFooter>
             <Button variant="success" className="w-full" onClick={recordPayment}>

@@ -12,27 +12,88 @@ import { ensureSignedIn } from "./auth";
 import { SHOP_ID, paisaToRupees, rupeesToPaisa } from "./firestore-schema";
 
 /**
- * Personal "Additional Notes" -- a standalone mini-ledger (note + amount).
+ * Personal "Additional Notes": each note is its own small named ledger.
  *
- * Deliberately kept OUT of useAppStore / AppData: nothing here is a customer
- * or an entry, so balanceOf, paidTotalOf, the dashboard Credit/Recovery
- * cards, charts, reports and PDFs can never include these amounts.
+ * Deliberately kept OUT of useAppStore / AppData, so these amounts can never
+ * appear in the dashboard, reports or PDFs.
  *
- * Storage: docs in the existing `settings` collection with ids "note_<id>"
- * (the existing rules already allow read/write there, so NO rules redeploy
- * is needed). The settings listener in store.ts reads only settings/main,
- * so it never sees these. Firestore's persistent cache gives offline
- * read/write and automatic sync, like the rest of the app.
+ * Storage: docs "note_<id>" in the existing `settings` collection (no rules
+ * change needed). `text` is the name; `lines` is a map so that adding or
+ * editing one line never overwrites a line added on another phone. Notes made
+ * before this keep their single `amountPaisa`, shown as the line "first"
+ * until that line is edited or deleted -- old data is never rewritten.
  */
-export interface Note {
+export interface NoteLine {
   id: string;
   text: string;
   amount: number;
   date: string; // ISO
 }
 
+export interface Note {
+  id: string;
+  name: string;
+  date: string; // ISO
+  lines: NoteLine[];
+  total: number;
+}
+
+interface StoredLine {
+  text?: string;
+  amountPaisa?: number;
+  date?: string;
+  deleted?: boolean;
+}
+
+interface StoredNote {
+  text?: string;
+  amountPaisa?: number;
+  date?: string;
+  deleted?: boolean;
+  lines?: Record<string, StoredLine>;
+}
+
 const PREFIX = "note_";
 const settingsCol = `shops/${SHOP_ID}/settings`;
+const newId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+function toNote(id: string, v: StoredNote): Note {
+  const date = v.date ?? new Date().toISOString();
+  const stored: Record<string, StoredLine> = { ...v.lines };
+  if (v.amountPaisa && !stored["first"]) {
+    stored["first"] = { text: "Amount", amountPaisa: v.amountPaisa, date };
+  }
+  const lines = Object.entries(stored)
+    .filter(([, l]) => !l.deleted)
+    .map(([lineId, l]) => ({
+      id: lineId,
+      text: l.text ?? "",
+      amount: paisaToRupees(l.amountPaisa ?? 0),
+      date: l.date ?? date,
+    }))
+    .sort((a, b) => +new Date(a.date) - +new Date(b.date));
+  return {
+    id,
+    name: v.text ?? "",
+    date,
+    lines,
+    total: lines.reduce((s, l) => s + l.amount, 0),
+  };
+}
+
+function update(noteId: string, data: Record<string, unknown>) {
+  const services = getFirebase();
+  if (!services) return;
+  updateDoc(doc(services.db, `${settingsCol}/${noteId}`), data).catch((err) =>
+    console.error("[notes] update failed", err),
+  );
+}
+
+const storedLine = (text: string, amount: number, date: string) => ({
+  text,
+  amountPaisa: rupeesToPaisa(amount),
+  date,
+});
 
 export function useNotes() {
   const [notes, setNotes] = React.useState<Note[]>([]);
@@ -55,29 +116,17 @@ export function useNotes() {
         return;
       }
       if (cancelled) return;
+      // Fires straight away for local changes, including while offline.
       unsub = onSnapshot(
         collection(services.db, settingsCol),
         (snap) => {
           if (cancelled) return;
-          const next: Note[] = [];
-          for (const d of snap.docs) {
-            if (!d.id.startsWith(PREFIX)) continue;
-            const v = d.data() as {
-              text?: string;
-              amountPaisa?: number;
-              date?: string;
-              deleted?: boolean;
-            };
-            if (v.deleted) continue;
-            next.push({
-              id: d.id,
-              text: v.text ?? "",
-              amount: paisaToRupees(v.amountPaisa ?? 0),
-              date: v.date ?? new Date().toISOString(),
-            });
-          }
-          next.sort((a, b) => +new Date(b.date) - +new Date(a.date));
-          setNotes(next);
+          setNotes(
+            snap.docs
+              .filter((d) => d.id.startsWith(PREFIX) && !(d.data() as StoredNote).deleted)
+              .map((d) => toNote(d.id, d.data() as StoredNote))
+              .sort((a, b) => +new Date(b.date) - +new Date(a.date)),
+          );
           setReady(true);
         },
         (err) => {
@@ -92,29 +141,41 @@ export function useNotes() {
     };
   }, []);
 
-  const addNote = React.useCallback((text: string, amount: number) => {
-    const id = PREFIX + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-    const date = new Date().toISOString();
-    setNotes((n) => [{ id, text, amount, date }, ...n]);
+  const addNote = React.useCallback((name: string, amount: number) => {
     const services = getFirebase();
     if (!services) return;
-    setDoc(doc(services.db, `${settingsCol}/${id}`), {
-      text,
-      amountPaisa: rupeesToPaisa(amount),
+    const date = new Date().toISOString();
+    setDoc(doc(services.db, `${settingsCol}/${PREFIX}${newId()}`), {
+      text: name,
+      amountPaisa: 0,
+      lines: amount ? { first: storedLine("Amount", amount, date) } : {},
       date,
       deleted: false,
       createdAt: serverTimestamp(),
     }).catch((err) => console.error("[notes] add failed", err));
   }, []);
 
-  const removeNote = React.useCallback((id: string) => {
-    setNotes((n) => n.filter((x) => x.id !== id));
-    const services = getFirebase();
-    if (!services) return;
-    updateDoc(doc(services.db, `${settingsCol}/${id}`), { deleted: true }).catch((err) =>
-      console.error("[notes] delete failed", err),
-    );
+  const renameNote = React.useCallback((id: string, name: string) => {
+    update(id, { text: name });
   }, []);
 
-  return { notes, ready, addNote, removeNote };
+  const removeNote = React.useCallback((id: string) => {
+    update(id, { deleted: true });
+  }, []);
+
+  /** Adds a line, or replaces the one with `lineId`. */
+  const saveLine = React.useCallback(
+    (noteId: string, text: string, amount: number, lineId = newId(), date?: string) => {
+      update(noteId, {
+        [`lines.${lineId}`]: storedLine(text, amount, date ?? new Date().toISOString()),
+      });
+    },
+    [],
+  );
+
+  const removeLine = React.useCallback((noteId: string, lineId: string) => {
+    update(noteId, { [`lines.${lineId}`]: { deleted: true } });
+  }, []);
+
+  return { notes, ready, addNote, renameNote, removeNote, saveLine, removeLine };
 }

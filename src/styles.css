@@ -148,3 +148,72 @@
     color: var(--color-foreground);
   }
 }
+
+/* Extra themes (picked in Settings). Black & white sits on top of .dark. */
+.dark.theme-black {
+  --background: oklch(0 0 0);
+  --foreground: oklch(1 0 0);
+  --card: oklch(0 0 0);
+  --card-foreground: oklch(1 0 0);
+  --popover: oklch(0.12 0 0);
+  --popover-foreground: oklch(1 0 0);
+  --primary: oklch(1 0 0);
+  --primary-foreground: oklch(0 0 0);
+  --secondary: oklch(0.2 0 0);
+  --secondary-foreground: oklch(1 0 0);
+  --muted: oklch(0.18 0 0);
+  --muted-foreground: oklch(0.8 0 0);
+  --accent: oklch(0.24 0 0);
+  --accent-foreground: oklch(1 0 0);
+  --success-foreground: oklch(0 0 0);
+  --border: oklch(1 0 0 / 28%);
+  --input: oklch(1 0 0 / 32%);
+  --ring: oklch(1 0 0);
+  --chart-2: oklch(0.85 0 0);
+}
+
+/* Large filled areas stay black too, outlined in white. */
+.theme-black .bg-primary {
+  --primary-foreground: oklch(1 0 0);
+  background-color: oklch(0.14 0 0);
+  color: oklch(1 0 0);
+  border: 1px solid oklch(1 0 0 / 45%);
+}
+
+/* White buttons inside those areas need black text. */
+.theme-black .bg-primary .text-primary {
+  color: oklch(0 0 0);
+}
+
+.theme-blue {
+  --background: oklch(0.975 0.012 250);
+  --primary: oklch(0.5 0.17 255);
+  --secondary: oklch(0.94 0.035 250);
+  --secondary-foreground: oklch(0.33 0.1 255);
+  --accent: oklch(0.92 0.045 250);
+  --accent-foreground: oklch(0.3 0.1 255);
+  --ring: oklch(0.5 0.17 255);
+  --chart-2: oklch(0.5 0.17 255);
+}
+
+.theme-purple {
+  --background: oklch(0.975 0.012 300);
+  --primary: oklch(0.48 0.18 300);
+  --secondary: oklch(0.94 0.035 300);
+  --secondary-foreground: oklch(0.33 0.11 300);
+  --accent: oklch(0.92 0.045 300);
+  --accent-foreground: oklch(0.3 0.11 300);
+  --ring: oklch(0.48 0.18 300);
+  --chart-2: oklch(0.48 0.18 300);
+}
+
+.theme-rose {
+  --background: oklch(0.975 0.012 10);
+  --primary: oklch(0.52 0.18 10);
+  --secondary: oklch(0.94 0.035 10);
+  --secondary-foreground: oklch(0.36 0.12 10);
+  --accent: oklch(0.92 0.045 10);
+  --accent-foreground: oklch(0.33 0.12 10);
+  --ring: oklch(0.52 0.18 10);
+  --chart-2: oklch(0.52 0.18 10);
+}

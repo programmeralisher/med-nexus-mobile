@@ -1,3 +1,11 @@
+import { THEMES, isThemeId } from "@/lib/theme";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,9 +23,7 @@ import {
   Download,
   History,
   LogOut,
-  Moon,
   Search,
-  Sun,
   Trash2,
   Upload,
   UserCog,
@@ -91,14 +97,21 @@ export function SettingsScreen({
   return (
     <div className="space-y-4">
       <Section title="Appearance">
-        <Button
-          variant="outline"
-          className="h-11 w-full justify-start"
-          onClick={() => store.setSettings({ theme: settings.theme === "dark" ? "light" : "dark" })}
+        <Select
+          value={settings.theme}
+          onValueChange={(v) => isThemeId(v) && store.setSettings({ theme: v })}
         >
-          {settings.theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          Switch to {settings.theme === "dark" ? "light" : "dark"} theme
-        </Button>
+          <SelectTrigger className="h-11 w-full" aria-label="App theme">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {THEMES.map((t) => (
+              <SelectItem key={t.id} value={t.id}>
+                {t.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </Section>
 
       <Section title="WhatsApp number">

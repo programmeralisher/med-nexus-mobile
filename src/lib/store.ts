@@ -21,6 +21,7 @@ import { ensureSignedIn, getDeviceId } from "./auth";
 import { getCurrentDevice } from "./activity";
 import { clearSnapshot, loadSnapshot, saveSnapshot } from "./snapshot";
 import { reportSync } from "./syncStatus";
+import { applyTheme, isThemeId, type ThemeId } from "./theme";
 import {
   customerDocPath,
   customersCollectionPath,
@@ -95,7 +96,7 @@ export interface HistoryItem {
 }
 
 export interface Settings {
-  theme: "light" | "dark";
+  theme: ThemeId;
   whatsapp: string;
 }
 
@@ -196,7 +197,7 @@ const THEME_KEY = "zeeshan-medical-khatta-theme";
 function loadLocalTheme(): Settings["theme"] {
   if (typeof window === "undefined") return defaultData.settings.theme;
   const v = window.localStorage.getItem(THEME_KEY);
-  return v === "dark" || v === "light" ? v : defaultData.settings.theme;
+  return isThemeId(v) ? v : defaultData.settings.theme;
 }
 
 function saveLocalTheme(theme: Settings["theme"]) {
@@ -880,7 +881,8 @@ export function useAppStore() {
   // Show the copy saved on this device straight away; live data replaces it.
   React.useLayoutEffect(() => {
     const saved = loadSnapshot();
-    if (saved) setData((d) => ({ ...d, ...saved, settings: { ...d.settings, ...saved.settings } }));
+    if (!saved) return;
+    setData((d) => ({ ...d, ...saved, settings: { ...saved.settings, theme: d.settings.theme } }));
   }, []);
 
   React.useEffect(() => {
@@ -894,9 +896,8 @@ export function useAppStore() {
   }, [data, live]);
 
   React.useEffect(() => {
-    if (!ready) return;
-    document.documentElement.classList.toggle("dark", data.settings.theme === "dark");
-  }, [data.settings.theme, ready]);
+    applyTheme(data.settings.theme);
+  }, [data.settings.theme]);
 
   const log = React.useCallback((text: string) => {
     const id = uid();
