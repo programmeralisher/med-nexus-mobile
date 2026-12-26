@@ -141,18 +141,20 @@ export function useNotes() {
     };
   }, []);
 
-  const addNote = React.useCallback((name: string, amount: number) => {
+  /** Creates an empty note ledger and returns its id. */
+  const addNote = React.useCallback((name: string) => {
     const services = getFirebase();
-    if (!services) return;
-    const date = new Date().toISOString();
-    setDoc(doc(services.db, `${settingsCol}/${PREFIX}${newId()}`), {
+    if (!services) return null;
+    const id = PREFIX + newId();
+    setDoc(doc(services.db, `${settingsCol}/${id}`), {
       text: name,
       amountPaisa: 0,
-      lines: amount ? { first: storedLine("Amount", amount, date) } : {},
-      date,
+      lines: {},
+      date: new Date().toISOString(),
       deleted: false,
       createdAt: serverTimestamp(),
     }).catch((err) => console.error("[notes] add failed", err));
+    return id;
   }, []);
 
   const renameNote = React.useCallback((id: string, name: string) => {
