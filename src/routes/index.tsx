@@ -1,6 +1,7 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { Login } from "@/components/Login";
+import { SyncStatus } from "@/components/SyncStatus";
 import { Dashboard } from "@/components/Dashboard";
 import { CreditsScreen } from "@/components/CreditsScreen";
 import { LedgerScreen } from "@/components/LedgerScreen";
@@ -213,6 +214,8 @@ function Index() {
             />
           ))}
       </main>
+
+      <SyncStatus />
 
       <nav
         ref={navRef}

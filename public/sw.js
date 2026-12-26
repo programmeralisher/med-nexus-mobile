@@ -58,19 +58,30 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   if (request.mode === "navigate") {
+    const network = fetch(request).then(async (response) => {
+      // Only save successful responses -- an error page must never
+      // replace the last good copy used when offline.
+      if (response.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(request, response.clone());
+      }
+      return response;
+    });
+    const saved = () =>
+      caches.match(request).then((cached) => cached || caches.match("/"));
+    // Weak internet must not leave a blank screen: after 3 seconds, or on a
+    // server error, open the saved copy instead. The fresh page is still
+    // saved for next time.
+    const slow = new Promise((resolve) => setTimeout(resolve, 3000));
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          // Only save successful responses -- an error page must never
-          // replace the last good copy used when offline.
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return response;
+      Promise.race([network, slow])
+        .then(async (response) => {
+          if (response && response.ok) return response;
+          return (await saved()) || response || network;
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match("/"))),
+        .catch(saved),
     );
+    event.waitUntil(network.catch(() => {}));
     return;
   }
 

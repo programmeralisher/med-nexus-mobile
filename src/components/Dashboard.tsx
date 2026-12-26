@@ -272,13 +272,13 @@ export function Dashboard({ data }: { data: AppData }) {
                 }}
                 formatter={(v: number) => fmtMoney(v)}
               />
-              <Bar
+              <Bar isAnimationActive={false}
                 dataKey="credit"
                 fill="var(--color-chart-2)"
                 radius={[4, 4, 0, 0]}
                 name="Credit"
               />
-              <Bar
+              <Bar isAnimationActive={false}
                 dataKey="recovery"
                 fill="var(--color-chart-1)"
                 radius={[4, 4, 0, 0]}

@@ -19,6 +19,8 @@ import {
 import { getFirebase } from "./firebase";
 import { ensureSignedIn, getDeviceId } from "./auth";
 import { getCurrentDevice } from "./activity";
+import { clearSnapshot, loadSnapshot, saveSnapshot } from "./snapshot";
+import { reportSync } from "./syncStatus";
 import {
   customerDocPath,
   customersCollectionPath,
@@ -269,6 +271,7 @@ function tsToIso(v: unknown): string {
 function subscribeAppData(
   setData: React.Dispatch<React.SetStateAction<AppData>>,
   setReady: React.Dispatch<React.SetStateAction<boolean>>,
+  onLive: () => void,
 ): () => void {
   let cancelled = false;
   const entriesUnsubs = new Map<string, Unsubscribe>();
@@ -276,9 +279,69 @@ function subscribeAppData(
   let historyUnsub: Unsubscribe | null = null;
   let settingsUnsub: Unsubscribe | null = null;
 
-  function showEmptyFallback() {
+  // Listener results are collected here and published to the screen together,
+  // so totals never "count up" one customer at a time.
+  let customerList: Omit<Customer, "entries">[] | null = null;
+  const entriesById = new Map<string, Entry[]>();
+  let publishTimer: ReturnType<typeof setTimeout> | null = null;
+  // If some customer's entries never arrive, stop waiting and show the rest.
+  let waitedEnough = false;
+  // Set when the server refuses this device; nothing is published after that.
+  let denied = false;
+  const giveUpTimer = setTimeout(() => {
+    waitedEnough = true;
+    schedulePublish();
+  }, 15000);
+
+  // "Synced" means: every listener's data is confirmed by the server and none
+  // of this device's writes are still waiting to be sent.
+  const meta = new Map<string, { fromCache: boolean; hasPendingWrites: boolean }>();
+  function track(key: string, m: { fromCache: boolean; hasPendingWrites: boolean }) {
+    meta.set(key, m);
+    const all = [...meta.values()];
+    reportSync({
+      fromCache: all.some((x) => x.fromCache),
+      pending: all.some((x) => x.hasPendingWrites),
+    });
+  }
+
+  function schedulePublish() {
+    if (publishTimer || cancelled) return;
+    publishTimer = setTimeout(publish, 30);
+  }
+
+  function publish() {
+    publishTimer = null;
+    const list = customerList;
+    if (cancelled || denied || !list) return;
+    const complete = list.every((c) => entriesById.has(c.id));
+    if (!complete && !waitedEnough) return;
+    setData((d) => {
+      const previous = new Map(d.customers.map((c) => [c.id, c.entries]));
+      return {
+        ...d,
+        customers: list.map((c) => ({
+          ...c,
+          entries: entriesById.get(c.id) ?? previous.get(c.id) ?? [],
+        })),
+      };
+    });
+    setReady(true);
+    if (complete) onLive();
+  }
+
+  function showEmptyFallback(accessDenied = false) {
     if (cancelled) return;
-    setData({ ...defaultData, settings: { ...defaultData.settings, theme: loadLocalTheme() } });
+    if (accessDenied) {
+      denied = true;
+      clearSnapshot();
+    }
+    // Unless access was refused, keep showing the copy saved on this device.
+    setData((d) =>
+      !accessDenied && d.customers.length
+        ? d
+        : { ...defaultData, settings: { ...defaultData.settings, theme: loadLocalTheme() } },
+    );
     setReady(true);
   }
 
@@ -306,6 +369,7 @@ function subscribeAppData(
     // which entries listeners should be active.
     customersUnsub = onSnapshot(
       query(collection(db, customersCollectionPath()), orderBy("createdAt", "desc")),
+      { includeMetadataChanges: true },
       (snap) => {
         if (cancelled) return;
         console.log(
@@ -314,72 +378,68 @@ function subscribeAppData(
           "docs, fromCache:",
           snap.metadata.fromCache,
         );
-        const currentIds = new Set<string>();
+        track("customers", snap.metadata);
+        // An empty answer from the local cache is not proof there are no
+        // customers -- keep showing the saved copy until the server replies.
+        if (snap.empty && snap.metadata.fromCache && !waitedEnough) return;
 
-        // Customers, newest-created first -- CreditsScreen and ReportsScreen
-        // both render store.data.customers directly with no re-sort of
-        // their own, so this order has to be right at the source, same as
-        // Phase 2. Preserves each customer's already-known `entries` (owned
-        // by the separate per-customer listener below) rather than
-        // resetting them to [] on every customer-list change.
-        setData((d) => {
-          const nextCustomers: Customer[] = [];
-          for (const cSnap of snap.docs) {
-            const cData = cSnap.data() as CustomerDoc;
-            if (cData.deleted) continue;
-            currentIds.add(cSnap.id);
-            const existing = d.customers.find((c) => c.id === cSnap.id);
-            nextCustomers.push({
-              id: cSnap.id,
-              name: cData.name,
-              contact: cData.contact,
-              paidMonths: cData.paidMonths ?? [],
-              updatedAt: tsToIso(cData.updatedAt),
-              entries: existing?.entries ?? [],
-              defaulter: cData.defaulter === true,
-              defaulterSince: cData.defaulter === true ? (cData.defaulterSince ?? null) : null,
-              starCustomer: cData.starCustomer === true,
-            });
-          }
-          return { ...d, customers: nextCustomers };
-        });
+        // Newest-created first, as the screens expect.
+        const currentIds = new Set<string>();
+        const nextCustomers: Omit<Customer, "entries">[] = [];
+        for (const cSnap of snap.docs) {
+          const cData = cSnap.data() as CustomerDoc;
+          if (cData.deleted) continue;
+          currentIds.add(cSnap.id);
+          nextCustomers.push({
+            id: cSnap.id,
+            name: cData.name,
+            contact: cData.contact,
+            paidMonths: cData.paidMonths ?? [],
+            updatedAt: tsToIso(cData.updatedAt),
+            defaulter: cData.defaulter === true,
+            defaulterSince: cData.defaulter === true ? (cData.defaulterSince ?? null) : null,
+            starCustomer: cData.starCustomer === true,
+          });
+        }
+        customerList = nextCustomers;
 
         // Start an entries listener for any customer newly seen.
         for (const id of currentIds) {
           if (cancelled || entriesUnsubs.has(id)) continue;
           const unsub = onSnapshot(
             collection(db, entriesCollectionPath(id)),
+            { includeMetadataChanges: true },
             (eSnap) => {
               if (cancelled) return;
-              // No orderBy here: LedgerScreen already sorts by date itself
-              // before rendering (confirmed before writing this in Phase
-              // 2), so listener delivery order doesn't matter.
-              setData((d) => ({
-                ...d,
-                customers: d.customers.map((c) => {
-                  if (c.id !== id) return c;
-                  const entries: Entry[] = [];
-                  for (const ed of eSnap.docs) {
-                    const eData = ed.data() as EntryDoc;
-                    if (eData.deleted) continue;
-                    entries.push({
-                      id: ed.id,
-                      type: eData.type,
-                      description: eData.description,
-                      amount: paisaToRupees(eData.amountPaisa),
-                      date: eData.date,
-                      balanceBefore:
-                        eData.balanceBeforePaisa != null
-                          ? paisaToRupees(eData.balanceBeforePaisa)
-                          : undefined,
-                    });
-                  }
-                  return { ...c, entries };
-                }),
-              }));
+              track(id, eSnap.metadata);
+              // No orderBy: LedgerScreen sorts by date itself.
+              const entries: Entry[] = [];
+              for (const ed of eSnap.docs) {
+                const eData = ed.data() as EntryDoc;
+                if (eData.deleted) continue;
+                entries.push({
+                  id: ed.id,
+                  type: eData.type,
+                  description: eData.description,
+                  amount: paisaToRupees(eData.amountPaisa),
+                  date: eData.date,
+                  balanceBefore:
+                    eData.balanceBeforePaisa != null
+                      ? paisaToRupees(eData.balanceBeforePaisa)
+                      : undefined,
+                });
+              }
+              entriesById.set(id, entries);
+              schedulePublish();
             },
             (err) => {
               console.error("[store] entries listener error for customer", id, err);
+              if (err.code === "permission-denied") {
+                showEmptyFallback(true);
+                return;
+              }
+              entriesById.set(id, []);
+              schedulePublish();
             },
           );
           entriesUnsubs.set(id, unsub);
@@ -392,17 +452,20 @@ function subscribeAppData(
           if (!currentIds.has(id)) {
             unsub();
             entriesUnsubs.delete(id);
+            entriesById.delete(id);
+            meta.delete(id);
           }
         }
 
-        setReady(true);
+        schedulePublish();
       },
       (err) => {
         // Reserved for a genuine failure (e.g. permission-denied) -- see the
         // block comment above for why the ordinary offline case doesn't
         // reach here the way it could with the old one-time fetch.
         console.error("[store] customers listener error; showing empty state", err);
-        showEmptyFallback();
+        // permission-denied: e.g. this device was removed from allowedDevices
+        showEmptyFallback(err.code === "permission-denied");
       },
     );
 
@@ -410,8 +473,10 @@ function subscribeAppData(
     // continuously up to date instead of only as of the last page load.
     historyUnsub = onSnapshot(
       query(collection(db, historyCollectionPath()), orderBy("at", "desc"), limit(500)),
+      { includeMetadataChanges: true },
       (snap) => {
         if (cancelled) return;
+        track("history", snap.metadata);
         setData((d) => ({
           ...d,
           history: snap.docs.map((hd) => {
@@ -427,8 +492,10 @@ function subscribeAppData(
     // device-local, same reasoning as Phase 2.
     settingsUnsub = onSnapshot(
       doc(db, settingsDocPath()),
+      { includeMetadataChanges: true },
       (snap) => {
         if (cancelled) return;
+        track("settings", snap.metadata);
         const remote = snap.exists() ? (snap.data() as SettingsDoc) : null;
         setData((d) => ({
           ...d,
@@ -443,6 +510,8 @@ function subscribeAppData(
 
   return () => {
     cancelled = true;
+    clearTimeout(giveUpTimer);
+    if (publishTimer) clearTimeout(publishTimer);
     customersUnsub?.();
     historyUnsub?.();
     settingsUnsub?.();
@@ -796,6 +865,8 @@ export function useAppStore() {
     settings: { ...defaultData.settings, theme: loadLocalTheme() },
   }));
   const [ready, setReady] = React.useState(false);
+  // True once complete live data has arrived; only then is a copy saved.
+  const [live, setLive] = React.useState(false);
 
   // Always mirrors the latest rendered data, updated synchronously during
   // render (not via an effect) so mutators can read the CURRENT customer
@@ -806,9 +877,21 @@ export function useAppStore() {
   const dataRef = React.useRef(data);
   dataRef.current = data;
 
-  React.useEffect(() => {
-    return subscribeAppData(setData, setReady);
+  // Show the copy saved on this device straight away; live data replaces it.
+  React.useLayoutEffect(() => {
+    const saved = loadSnapshot();
+    if (saved) setData((d) => ({ ...d, ...saved, settings: { ...d.settings, ...saved.settings } }));
   }, []);
+
+  React.useEffect(() => {
+    return subscribeAppData(setData, setReady, () => setLive(true));
+  }, []);
+
+  React.useEffect(() => {
+    if (!live) return;
+    const t = setTimeout(() => saveSnapshot(data), 1000);
+    return () => clearTimeout(t);
+  }, [data, live]);
 
   React.useEffect(() => {
     if (!ready) return;
