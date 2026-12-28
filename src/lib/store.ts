@@ -4,6 +4,7 @@ import {
   arrayUnion,
   collection,
   doc,
+  type Firestore,
   getDocs,
   limit,
   onSnapshot,
@@ -21,6 +22,14 @@ import { ensureSignedIn, getDeviceId } from "./auth";
 import { getCurrentDevice } from "./activity";
 import { clearSnapshot, loadSnapshot, saveSnapshot } from "./snapshot";
 import { reportSync } from "./syncStatus";
+import {
+  clearSyncState,
+  countCached,
+  loadSyncState,
+  saveSyncState,
+  since,
+  type SyncState,
+} from "./deltaSync";
 import { applyTheme, isThemeId, type ThemeId } from "./theme";
 import {
   customerDocPath,
@@ -273,6 +282,7 @@ function subscribeAppData(
   setData: React.Dispatch<React.SetStateAction<AppData>>,
   setReady: React.Dispatch<React.SetStateAction<boolean>>,
   onLive: () => void,
+  restart: () => void,
 ): () => void {
   let cancelled = false;
   const entriesUnsubs = new Map<string, Unsubscribe>();
@@ -294,6 +304,61 @@ function subscribeAppData(
     schedulePublish();
   }, 15000);
 
+  // Changes-only sync (see deltaSync.ts). `saved` is null during a full sync.
+  let saved: SyncState | null = null;
+  let uid = "";
+  let listComplete = false;
+  let customersAt = 0;
+  let historyAt = 0;
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let stateSaved = false;
+  const known = new Set<string>();
+  const serverUnsubs: Unsubscribe[] = [];
+  const changedLedgers = new Set<string>();
+
+  const newest = (
+    docs: { metadata: { hasPendingWrites: boolean }; data: () => unknown }[],
+    field: "updatedAt" | "at",
+    start: number,
+  ) =>
+    docs.reduce((max, d) => {
+      if (d.metadata.hasPendingWrites) return max;
+      const t = (d.data() as Record<string, Timestamp | null | undefined>)[field];
+      return t ? Math.max(max, t.toMillis()) : max;
+    }, start);
+
+  // Only once the server has confirmed everything may the next open skip it.
+  function scheduleSaveState(db: Firestore) {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const all = [...meta.values()];
+      if (cancelled || denied || all.some((m) => m.fromCache || m.hasPendingWrites)) return;
+      if (!saved && !listComplete) return;
+      try {
+        const docs = await countCached(db);
+        if (cancelled || denied) return;
+        saveSyncState({
+          uid,
+          fullAt: saved ? saved.fullAt : Date.now(),
+          customersAt,
+          historyAt,
+          known: [...known],
+          docs,
+        });
+      } catch (err) {
+        console.error("[store] could not save sync state", err);
+        return;
+      }
+      // After a full sync, switch straight to changes-only listening.
+      if (!saved && !stateSaved) {
+        stateSaved = true;
+        restart();
+      }
+    }, 1500);
+  }
+
+  let database: Firestore | null = null;
+
   // "Synced" means: every listener's data is confirmed by the server and none
   // of this device's writes are still waiting to be sent.
   const meta = new Map<string, { fromCache: boolean; hasPendingWrites: boolean }>();
@@ -304,6 +369,7 @@ function subscribeAppData(
       fromCache: all.some((x) => x.fromCache),
       pending: all.some((x) => x.hasPendingWrites),
     });
+    if (database) scheduleSaveState(database);
   }
 
   function schedulePublish() {
@@ -328,7 +394,14 @@ function subscribeAppData(
       };
     });
     setReady(true);
-    if (complete) onLive();
+    if (complete) {
+      onLive();
+      listComplete = true;
+      if (!saved) {
+        for (const c of list) known.add(c.id);
+        if (database) scheduleSaveState(database);
+      }
+    }
   }
 
   function showEmptyFallback(accessDenied = false) {
@@ -336,6 +409,7 @@ function subscribeAppData(
     if (accessDenied) {
       denied = true;
       clearSnapshot();
+      clearSyncState();
     }
     // Unless access was refused, keep showing the copy saved on this device.
     setData((d) =>
@@ -354,7 +428,7 @@ function subscribeAppData(
     }
 
     try {
-      await ensureSignedIn();
+      uid = (await ensureSignedIn())?.uid ?? "";
     } catch (err) {
       console.error("[store] Firebase sign-in failed; showing empty state", err);
       showEmptyFallback();
@@ -364,13 +438,34 @@ function subscribeAppData(
     if (cancelled) return;
     const { db } = services;
 
+    saved = await loadSyncState(db, uid);
+    if (cancelled) return;
+    database = db;
+    // In changes-only mode the listeners below read this device's cache, which
+    // the server listeners at the end of this function keep up to date.
+    const options = saved
+      ? ({ includeMetadataChanges: true, source: "cache" } as const)
+      : ({ includeMetadataChanges: true } as const);
+    // A cache listener says nothing about the server, only about unsent writes.
+    const view = (m: { fromCache: boolean; hasPendingWrites: boolean }) => ({
+      fromCache: saved ? false : m.fromCache,
+      hasPendingWrites: m.hasPendingWrites,
+    });
+    if (saved) {
+      customersAt = saved.customersAt;
+      historyAt = saved.historyAt;
+      for (const id of saved.known) known.add(id);
+      meta.set("changes", { fromCache: true, hasPendingWrites: false });
+      meta.set("new-history", { fromCache: true, hasPendingWrites: false });
+    }
+
     // Customers listener. Also owns the dynamic fan-out of per-customer
     // entries listeners: every time the customer LIST changes (a customer
     // added, soft-deleted, or otherwise no longer matching), it reconciles
     // which entries listeners should be active.
     customersUnsub = onSnapshot(
       query(collection(db, customersCollectionPath()), orderBy("createdAt", "desc")),
-      { includeMetadataChanges: true },
+      options,
       (snap) => {
         if (cancelled) return;
         console.log(
@@ -379,10 +474,11 @@ function subscribeAppData(
           "docs, fromCache:",
           snap.metadata.fromCache,
         );
-        track("customers", snap.metadata);
+        track("customers", view(snap.metadata));
+        if (!saved) customersAt = newest(snap.docs, "updatedAt", customersAt);
         // An empty answer from the local cache is not proof there are no
         // customers -- keep showing the saved copy until the server replies.
-        if (snap.empty && snap.metadata.fromCache && !waitedEnough) return;
+        if (!saved && snap.empty && snap.metadata.fromCache && !waitedEnough) return;
 
         // Newest-created first, as the screens expect.
         const currentIds = new Set<string>();
@@ -409,10 +505,10 @@ function subscribeAppData(
           if (cancelled || entriesUnsubs.has(id)) continue;
           const unsub = onSnapshot(
             collection(db, entriesCollectionPath(id)),
-            { includeMetadataChanges: true },
+            options,
             (eSnap) => {
               if (cancelled) return;
-              track(id, eSnap.metadata);
+              track(id, view(eSnap.metadata));
               // No orderBy: LedgerScreen sorts by date itself.
               const entries: Entry[] = [];
               for (const ed of eSnap.docs) {
@@ -474,10 +570,11 @@ function subscribeAppData(
     // continuously up to date instead of only as of the last page load.
     historyUnsub = onSnapshot(
       query(collection(db, historyCollectionPath()), orderBy("at", "desc"), limit(500)),
-      { includeMetadataChanges: true },
+      options,
       (snap) => {
         if (cancelled) return;
-        track("history", snap.metadata);
+        track("history", view(snap.metadata));
+        if (!saved) historyAt = newest(snap.docs, "at", historyAt);
         setData((d) => ({
           ...d,
           history: snap.docs.map((hd) => {
@@ -505,6 +602,73 @@ function subscribeAppData(
       },
       (err) => console.error("[store] settings listener error", err),
     );
+
+    if (saved) listenForChanges(db, saved);
+  }
+
+  /** Asks the server only for what changed; results land in the local cache. */
+  function listenForChanges(db: Firestore, from: SyncState) {
+    const onError = (err: { code: string }) => {
+      console.error("[store] change listener error", err);
+      if (err.code === "permission-denied") showEmptyFallback(true);
+    };
+    serverUnsubs.push(
+      onSnapshot(
+        query(
+          collection(db, customersCollectionPath()),
+          where("updatedAt", ">", since(from.customersAt)),
+        ),
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (cancelled) return;
+          for (const cSnap of snap.docs) {
+            const id = cSnap.id;
+            if ((cSnap.data() as CustomerDoc).deleted) {
+              // Fetch the whole ledger again if this customer is restored.
+              known.delete(id);
+              continue;
+            }
+            if (changedLedgers.has(id)) continue;
+            changedLedgers.add(id);
+            const whole = !known.has(id);
+            const ledger = collection(db, entriesCollectionPath(id));
+            meta.set(`new-${id}`, { fromCache: true, hasPendingWrites: false });
+            serverUnsubs.push(
+              onSnapshot(
+                whole ? ledger : query(ledger, where("updatedAt", ">", since(from.customersAt))),
+                { includeMetadataChanges: true },
+                (eSnap) => {
+                  if (cancelled) return;
+                  if (!eSnap.metadata.fromCache) known.add(id);
+                  track(`new-${id}`, eSnap.metadata);
+                },
+                onError,
+              ),
+            );
+          }
+          customersAt = newest(snap.docs, "updatedAt", customersAt);
+          track("changes", snap.metadata);
+        },
+        onError,
+      ),
+    );
+    serverUnsubs.push(
+      onSnapshot(
+        query(
+          collection(db, historyCollectionPath()),
+          where("at", ">", since(from.historyAt)),
+          orderBy("at", "desc"),
+          limit(500),
+        ),
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (cancelled) return;
+          historyAt = newest(snap.docs, "at", historyAt);
+          track("new-history", snap.metadata);
+        },
+        onError,
+      ),
+    );
   }
 
   void start();
@@ -513,6 +677,8 @@ function subscribeAppData(
     cancelled = true;
     clearTimeout(giveUpTimer);
     if (publishTimer) clearTimeout(publishTimer);
+    if (saveTimer) clearTimeout(saveTimer);
+    for (const unsub of serverUnsubs) unsub();
     customersUnsub?.();
     historyUnsub?.();
     settingsUnsub?.();
@@ -868,6 +1034,8 @@ export function useAppStore() {
   const [ready, setReady] = React.useState(false);
   // True once complete live data has arrived; only then is a copy saved.
   const [live, setLive] = React.useState(false);
+  // Bumped to restart the listeners after a full sync.
+  const [round, setRound] = React.useState(0);
 
   // Always mirrors the latest rendered data, updated synchronously during
   // render (not via an effect) so mutators can read the CURRENT customer
@@ -886,8 +1054,13 @@ export function useAppStore() {
   }, []);
 
   React.useEffect(() => {
-    return subscribeAppData(setData, setReady, () => setLive(true));
-  }, []);
+    return subscribeAppData(
+      setData,
+      setReady,
+      () => setLive(true),
+      () => setRound((n) => n + 1),
+    );
+  }, [round]);
 
   React.useEffect(() => {
     if (!live) return;
