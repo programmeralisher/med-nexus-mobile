@@ -509,6 +509,9 @@ function subscribeAppData(
             (eSnap) => {
               if (cancelled) return;
               track(id, view(eSnap.metadata));
+              // A server confirmation with no changed entries must not redraw
+              // the whole app: with many customers that takes a long time.
+              if (entriesById.has(id) && eSnap.docChanges().length === 0) return;
               // No orderBy: LedgerScreen sorts by date itself.
               const entries: Entry[] = [];
               for (const ed of eSnap.docs) {
