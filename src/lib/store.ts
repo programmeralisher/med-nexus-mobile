@@ -778,34 +778,39 @@ export async function fetchDeletedCustomers(): Promise<DeletedCustomer[]> {
     const snap = await getDocs(
       query(collection(db, customersCollectionPath()), where("deleted", "==", true)),
     );
-    const results: DeletedCustomer[] = [];
-    for (const cSnap of snap.docs) {
-      const cData = cSnap.data() as CustomerDoc;
-      const eSnap = await getDocs(collection(db, entriesCollectionPath(cSnap.id)));
-      const entries: Entry[] = [];
-      for (const ed of eSnap.docs) {
-        const eData = ed.data() as EntryDoc;
-        if (eData.deleted) continue;
-        entries.push({
-          id: ed.id,
-          type: eData.type,
-          description: eData.description,
-          amount: paisaToRupees(eData.amountPaisa),
-          date: eData.date,
-          balanceBefore:
-            eData.balanceBeforePaisa != null ? paisaToRupees(eData.balanceBeforePaisa) : undefined,
-        });
-      }
-      results.push({
-        id: cSnap.id,
-        name: cData.name,
-        contact: cData.contact,
-        paidMonths: cData.paidMonths ?? [],
-        updatedAt: tsToIso(cData.updatedAt),
-        entries,
-        deletedAt: tsToIso(cData.deletedAt),
-      });
-    }
+    // All ledgers are asked for together: one at a time, every deleted
+    // customer added a full network round trip.
+    const results = await Promise.all(
+      snap.docs.map(async (cSnap): Promise<DeletedCustomer> => {
+        const cData = cSnap.data() as CustomerDoc;
+        const eSnap = await getDocs(collection(db, entriesCollectionPath(cSnap.id)));
+        const entries: Entry[] = [];
+        for (const ed of eSnap.docs) {
+          const eData = ed.data() as EntryDoc;
+          if (eData.deleted) continue;
+          entries.push({
+            id: ed.id,
+            type: eData.type,
+            description: eData.description,
+            amount: paisaToRupees(eData.amountPaisa),
+            date: eData.date,
+            balanceBefore:
+              eData.balanceBeforePaisa != null
+                ? paisaToRupees(eData.balanceBeforePaisa)
+                : undefined,
+          });
+        }
+        return {
+          id: cSnap.id,
+          name: cData.name,
+          contact: cData.contact,
+          paidMonths: cData.paidMonths ?? [],
+          updatedAt: tsToIso(cData.updatedAt),
+          entries,
+          deletedAt: tsToIso(cData.deletedAt),
+        };
+      }),
+    );
     return results;
   } catch (err) {
     console.error("[store] Firestore: fetch deleted customers failed", err);
