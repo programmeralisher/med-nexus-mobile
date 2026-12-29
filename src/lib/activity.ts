@@ -8,6 +8,7 @@ import {
   orderBy,
   query,
   setDoc,
+  where,
 } from "firebase/firestore";
 import { getFirebase } from "./firebase";
 import { ensureSignedIn } from "./auth";
@@ -109,11 +110,16 @@ export interface ActivityRow {
   deviceName: string | null;
 }
 
-export function useActivity() {
+/** The most lines shown for one date range. */
+export const ACTIVITY_LIMIT = 1500;
+
+/** Activity from `from` (ms) up to but not including `to`; no `to` means until now. */
+export function useActivity(from: number, to: number | null) {
   const [allowed, setAllowed] = React.useState<{ uid: string; name: string }[]>([]);
   const [seen, setSeen] = React.useState<Record<string, string>>({});
   const [rows, setRows] = React.useState<ActivityRow[]>([]);
-  const [ready, setReady] = React.useState(false);
+  const [loadedKey, setLoadedKey] = React.useState<string | null>(null);
+  const [savedOnly, setSavedOnly] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [myUid, setMyUid] = React.useState<string | null>(null);
 
@@ -123,7 +129,6 @@ export function useActivity() {
     (async () => {
       const services = getFirebase();
       if (!services) {
-        setReady(true);
         return;
       }
       try {
@@ -132,14 +137,12 @@ export function useActivity() {
       } catch (err) {
         console.error("[activity] sign-in failed", err);
         setError("Could not sign in to load activity.");
-        setReady(true);
         return;
       }
       if (cancelled) return;
       const fail = (what: string) => (err: unknown) => {
         console.error(`[activity] ${what} listener error`, err);
         setError(`Could not load ${what} (${(err as { code?: string })?.code ?? "error"}).`);
-        setReady(true);
       };
 
       unsubs.push(
@@ -174,34 +177,6 @@ export function useActivity() {
           fail("last active times"),
         ),
       );
-
-      unsubs.push(
-        onSnapshot(
-          query(collection(services.db, historyCol), orderBy("at", "desc"), limit(1500)),
-          (snap) => {
-            if (cancelled) return;
-            setRows(
-              snap.docs.map((d) => {
-                const v = d.data({ serverTimestamps: "estimate" }) as {
-                  at?: { toDate: () => Date };
-                  text?: string;
-                  deviceUid?: string;
-                  deviceName?: string;
-                };
-                return {
-                  id: d.id,
-                  at: (v.at?.toDate ? v.at.toDate() : new Date()).toISOString(),
-                  text: v.text ?? "",
-                  deviceUid: v.deviceUid ?? null,
-                  deviceName: v.deviceName ?? null,
-                };
-              }),
-            );
-            setReady(true);
-          },
-          fail("activity"),
-        ),
-      );
     })();
     return () => {
       cancelled = true;
@@ -209,10 +184,73 @@ export function useActivity() {
     };
   }, []);
 
+  // History is asked for by date, so any past day can be opened and only the
+  // lines in that range are read.
+  React.useEffect(() => {
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    const key = `${from}:${to}`;
+    (async () => {
+      const services = getFirebase();
+      if (!services) return setLoadedKey(key);
+      try {
+        await ensureSignedIn();
+      } catch {
+        return setLoadedKey(key); // the effect above shows the message
+      }
+      if (cancelled) return;
+      unsub = onSnapshot(
+        query(
+          collection(services.db, historyCol),
+          where("at", ">=", new Date(from)),
+          ...(to === null ? [] : [where("at", "<", new Date(to))]),
+          orderBy("at", "desc"),
+          limit(ACTIVITY_LIMIT),
+        ),
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (cancelled) return;
+          setRows(
+            snap.docs.map((d) => {
+              const v = d.data({ serverTimestamps: "estimate" }) as {
+                at?: { toDate: () => Date };
+                text?: string;
+                deviceUid?: string;
+                deviceName?: string;
+              };
+              return {
+                id: d.id,
+                at: (v.at?.toDate ? v.at.toDate() : new Date()).toISOString(),
+                text: v.text ?? "",
+                deviceUid: v.deviceUid ?? null,
+                deviceName: v.deviceName ?? null,
+              };
+            }),
+          );
+          setSavedOnly(snap.metadata.fromCache);
+          setLoadedKey(key);
+        },
+        (err) => {
+          console.error("[activity] activity listener error", err);
+          setError(`Could not load activity (${(err as { code?: string })?.code ?? "error"}).`);
+          setLoadedKey(key);
+        },
+      );
+    })();
+    return () => {
+      cancelled = true;
+      unsub?.();
+      setRows([]);
+    };
+  }, [from, to]);
+
+  const ready = loadedKey === `${from}:${to}`;
+
   /** Device list: every allowed device, plus any device seen in the log but no longer allowed. */
   const devices = React.useMemo<DeviceInfo[]>(() => {
     const newestActivity: Record<string, string> = {};
-    for (const r of rows) {
+    // A past date range says nothing about when a device was last active.
+    for (const r of to === null ? rows : []) {
       if (r.deviceUid && !newestActivity[r.deviceUid]) newestActivity[r.deviceUid] = r.at;
     }
     const byUid = new Map<string, string>(); // uid -> name
@@ -227,7 +265,7 @@ export function useActivity() {
         return { uid, name: name || "Unnamed device", lastActive, isThisDevice: uid === myUid };
       })
       .sort((a, b) => (b.lastActive ?? "").localeCompare(a.lastActive ?? ""));
-  }, [allowed, seen, rows, myUid]);
+  }, [allowed, seen, rows, to, myUid]);
 
-  return { devices, rows, ready, error };
+  return { devices, rows, ready, savedOnly, error };
 }

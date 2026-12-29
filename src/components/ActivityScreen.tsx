@@ -1,15 +1,39 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
-import { useActivity, type ActivityRow } from "@/lib/activity";
+import { ACTIVITY_LIMIT, useActivity, type ActivityRow } from "@/lib/activity";
 import { ArrowLeft, Smartphone } from "lucide-react";
 
-type Period = "today" | "week" | "month" | "year";
+type Period = "today" | "week" | "month" | "year" | "date";
 const PERIODS: { id: Period; label: string }[] = [
   { id: "today", label: "Today" },
   { id: "week", label: "Week" },
   { id: "month", label: "Month" },
   { id: "year", label: "Year" },
+  { id: "date", label: "Pick date" },
 ];
+
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const FIRST_YEAR = 2025;
+
+/** A chosen year, month (1-12, or 0 for all) and day (or 0 for all). */
+interface Picked {
+  year: number;
+  month: number;
+  day: number;
+}
 
 /** 1:20 pm Mon 5-10-26 */
 function fmtStamp(iso: string) {
@@ -21,19 +45,28 @@ function fmtStamp(iso: string) {
   return `${time} ${day} ${d.getDate()}-${d.getMonth() + 1}-${String(d.getFullYear()).slice(2)}`;
 }
 
-function inPeriod(iso: string, p: Period) {
-  const d = new Date(iso);
+/** Start and end of the chosen period, in this phone's time. */
+function rangeOf(p: Period, picked: Picked): [number, number | null] {
   const now = new Date();
-  if (p === "today") return d.toDateString() === now.toDateString();
-  if (p === "week") return now.getTime() - d.getTime() < 7 * 24 * 3600 * 1000;
-  if (p === "month")
-    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
-  return d.getFullYear() === now.getFullYear();
+  const [y, m, d] = [now.getFullYear(), now.getMonth(), now.getDate()];
+  if (p === "today") return [new Date(y, m, d).getTime(), null];
+  if (p === "week") return [new Date(y, m, d - 6).getTime(), null];
+  if (p === "month") return [new Date(y, m, 1).getTime(), null];
+  if (p === "year") return [new Date(y, 0, 1).getTime(), null];
+  const { year, month, day } = picked;
+  if (!month) return [new Date(year, 0, 1).getTime(), new Date(year + 1, 0, 1).getTime()];
+  if (!day) return [new Date(year, month - 1, 1).getTime(), new Date(year, month, 1).getTime()];
+  return [new Date(year, month - 1, day).getTime(), new Date(year, month - 1, day + 1).getTime()];
 }
 
 export function ActivityScreen({ onBack }: { onBack: () => void }) {
-  const { devices, rows, ready, error } = useActivity();
   const [period, setPeriod] = React.useState<Period>("today");
+  const [picked, setPicked] = React.useState<Picked>(() => {
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() };
+  });
+  const [from, to] = rangeOf(period, picked);
+  const { devices, rows, ready, savedOnly, error } = useActivity(from, to);
   const [deviceFilter, setDeviceFilter] = React.useState("all");
 
   const nameOf = (r: ActivityRow) => {
@@ -46,9 +79,20 @@ export function ActivityScreen({ onBack }: { onBack: () => void }) {
     return r.deviceName ?? "Unknown device (before tracking)";
   };
 
-  const shown = rows.filter(
-    (r) => inPeriod(r.at, period) && (deviceFilter === "all" || r.deviceUid === deviceFilter),
+  const shown = rows.filter((r) => deviceFilter === "all" || r.deviceUid === deviceFilter);
+  const loading = !ready || (savedOnly && rows.length === 0 && navigator.onLine);
+  const years = Array.from(
+    { length: new Date().getFullYear() - FIRST_YEAR + 1 },
+    (_, i) => new Date().getFullYear() - i,
   );
+  const daysInMonth = picked.month ? new Date(picked.year, picked.month, 0).getDate() : 0;
+  /** Change year or month, keeping the day only if that month has it. */
+  const pick = (next: Picked) => {
+    const last = next.month ? new Date(next.year, next.month, 0).getDate() : 0;
+    setPicked({ ...next, day: Math.min(next.day, last) });
+  };
+  const select =
+    "h-10 w-full rounded-md border border-input bg-background px-2 text-sm text-foreground";
 
   const chip = (on: boolean) =>
     "inline-flex h-8 items-center rounded-full px-3 text-sm font-medium transition-colors " +
@@ -113,6 +157,55 @@ export function ActivityScreen({ onBack }: { onBack: () => void }) {
             </button>
           ))}
         </div>
+        {period === "date" && (
+          <div className="grid grid-cols-3 gap-2">
+            <label className="space-y-1 text-xs text-muted-foreground">
+              Year
+              <select
+                className={select}
+                value={picked.year}
+                onChange={(e) => pick({ ...picked, year: Number(e.target.value) })}
+              >
+                {years.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs text-muted-foreground">
+              Month
+              <select
+                className={select}
+                value={picked.month}
+                onChange={(e) => pick({ ...picked, month: Number(e.target.value) })}
+              >
+                <option value={0}>All months</option>
+                {MONTHS.map((name, i) => (
+                  <option key={name} value={i + 1}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs text-muted-foreground">
+              Day
+              <select
+                className={select}
+                value={picked.day}
+                disabled={!picked.month}
+                onChange={(e) => pick({ ...picked, day: Number(e.target.value) })}
+              >
+                <option value={0}>All days</option>
+                {Array.from({ length: daysInMonth }, (_, i) => (
+                  <option key={i + 1} value={i + 1}>
+                    {i + 1}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
         <select
           value={deviceFilter}
           onChange={(e) => setDeviceFilter(e.target.value)}
@@ -124,12 +217,30 @@ export function ActivityScreen({ onBack }: { onBack: () => void }) {
               {d.name}
             </option>
           ))}
+          {deviceFilter !== "all" && !devices.some((d) => d.uid === deviceFilter) && (
+            <option value={deviceFilter}>Removed device</option>
+          )}
         </select>
         <p className="text-xs text-muted-foreground">
-          {shown.length} {shown.length === 1 ? "activity" : "activities"}
+          {loading
+            ? "Loading..."
+            : `${shown.length} ${shown.length === 1 ? "activity" : "activities"}`}
+          {period === "date" &&
+            picked.day > 0 &&
+            ` on ${String(picked.day).padStart(2, "0")}/${String(picked.month).padStart(2, "0")}/${picked.year}`}
         </p>
+        {ready && rows.length === ACTIVITY_LIMIT && (
+          <p className="text-xs text-muted-foreground">
+            Only the newest {ACTIVITY_LIMIT} are shown. Pick a month or a day to see older ones.
+          </p>
+        )}
+        {ready && savedOnly && !navigator.onLine && (
+          <p className="text-xs text-muted-foreground">
+            Offline: showing only what is saved on this phone.
+          </p>
+        )}
 
-        {ready && shown.length === 0 ? (
+        {!loading && shown.length === 0 ? (
           <p className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
             No activity in this period.
           </p>
